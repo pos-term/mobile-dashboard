@@ -18,12 +18,18 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import okhttp3.HttpUrl;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
+import okhttp3.sse.EventSource;
+import okhttp3.sse.EventSourceListener;
 import retrofit2.Response;
 
 public final class PaymentProcessorClientTest {
@@ -94,6 +100,44 @@ public final class PaymentProcessorClientTest {
         assertEquals("LIMIT_EXCEEDED", url.queryParameter("reason"));
         assertEquals("25", url.queryParameter("limit"));
         assertEquals("cursor-1", url.queryParameter("cursor"));
+    }
+
+    @Test
+    public void transactionStreamSendsBearerAndReplayCursorAndReadsNamedEvents() throws Exception {
+        server.enqueue(new MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(": connected\n\n"
+                        + "id: journal/2-0\nevent: transaction.updated\ndata: {\"status\":\"success\"}\n\n"
+                        + ": keep-alive\n\n"
+                        + "id: journal/3-0\nevent: resync\ndata: {}\n\n"));
+        List<String> events = new ArrayList<>();
+        CountDownLatch closed = new CountDownLatch(1);
+        EventSource source = client.openTransactionStream("journal/1-0", new EventSourceListener() {
+            @Override
+            public void onEvent(EventSource source, String id, String type, String data) {
+                events.add(id + " " + type + " " + data);
+            }
+
+            @Override
+            public void onClosed(EventSource source) {
+                closed.countDown();
+            }
+        });
+        try {
+            RecordedRequest request = server.takeRequest(5, TimeUnit.SECONDS);
+            assertNotNull(request);
+            assertEquals("/v1/transactions/stream", request.getPath());
+            assertEquals("text/event-stream", request.getHeader("Accept"));
+            assertEquals("Bearer test-token", request.getHeader("Authorization"));
+            assertEquals("journal/1-0", request.getHeader("Last-Event-ID"));
+            assertTrue(closed.await(5, TimeUnit.SECONDS));
+            assertEquals(Arrays.asList(
+                    "journal/2-0 transaction.updated {\"status\":\"success\"}",
+                    "journal/3-0 resync {}"
+            ), events);
+        } finally {
+            source.cancel();
+        }
     }
 
     @Test

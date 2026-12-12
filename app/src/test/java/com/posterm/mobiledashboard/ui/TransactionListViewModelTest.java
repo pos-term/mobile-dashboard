@@ -3,6 +3,7 @@ package com.posterm.mobiledashboard.ui;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule;
@@ -158,6 +159,153 @@ public final class TransactionListViewModelTest {
         assertFalse(stateOf(viewModel).hasPrevious());
     }
 
+    @Test
+    public void liveEventsReloadActiveFilterAfterPendingBecomesFinal() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        TransactionFilter filter = new TransactionFilter(null, TransactionStatus.PENDING, null, null);
+        repository.succeed(emptyPage());
+        viewModel.applyFilter(filter);
+        repository.succeed(emptyPage());
+        viewModel.startUpdates();
+        repository.listener.onOpen();
+        repository.listener.onHistoryChanged("journal/1-0");
+        repository.listener.onHistoryChanged("journal/2-0");
+        assertEquals(1, scheduler.tasks.size());
+
+        scheduler.runNext(250);
+        assertEquals(filter, repository.filters.get(2));
+        repository.succeed(page("tx-pending", null, "pending"));
+        assertEquals(TransactionStatus.PENDING,
+                stateOf(viewModel).getTransactions().get(0).getStatus());
+
+        repository.listener.onHistoryChanged("journal/3-0");
+        scheduler.runNext(250);
+        assertEquals(filter, repository.filters.get(3));
+        repository.succeed(emptyPage());
+        assertEquals(TransactionListState.Status.EMPTY, stateOf(viewModel).getStatus());
+    }
+
+    @Test
+    public void liveEventDuringRestRefreshReloadsFinalStatusWithoutAddingADuplicate() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        viewModel.startUpdates();
+        repository.listener.onOpen();
+        repository.succeed(emptyPage());
+        scheduler.runNext(250);
+
+        repository.listener.onHistoryChanged("journal/1-0");
+        assertTrue(scheduler.tasks.isEmpty());
+        repository.succeed(page("tx-live", null, "pending"));
+        assertEquals(TransactionStatus.PENDING,
+                stateOf(viewModel).getTransactions().get(0).getStatus());
+
+        scheduler.runNext(250);
+        repository.succeed(page("tx-live", null, "failed"));
+        assertEquals(1, stateOf(viewModel).getTransactions().size());
+        assertEquals(TransactionStatus.FAILED,
+                stateOf(viewModel).getTransactions().get(0).getStatus());
+    }
+
+    @Test
+    public void updatesDuringPagingCoalesceAndRefreshTheNewPageAtItsCursor() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(page("tx-page-1", "cursor-2"));
+        viewModel.startUpdates();
+        repository.listener.onOpen();
+        viewModel.loadNextPage();
+        repository.listener.onHistoryChanged("journal/1-0");
+        scheduler.runNext(250);
+        repository.listener.onHistoryChanged("journal/2-0");
+        assertEquals(2, repository.cursors.size());
+        assertTrue(scheduler.tasks.isEmpty());
+
+        repository.succeed(page("tx-page-2", "cursor-3"));
+        scheduler.runNext(250);
+        assertEquals(Arrays.asList(null, "cursor-2", "cursor-2"), repository.cursors);
+        repository.succeed(emptyPage());
+        assertEquals(2, stateOf(viewModel).getPageNumber());
+        assertTrue(stateOf(viewModel).hasPrevious());
+        assertFalse(stateOf(viewModel).hasMore());
+    }
+
+    @Test
+    public void reconnectResumesFromLastEventAndResyncReplacesThePage() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(emptyPage());
+        viewModel.startUpdates();
+        repository.listener.onHistoryChanged("journal/1-0");
+        scheduler.runNext(250);
+        repository.succeed(page("tx-before", null));
+        repository.listener.onDisconnected();
+        assertEquals(1, repository.streamCursors.size());
+
+        scheduler.runNext(1_000);
+        assertEquals(Arrays.asList(null, "journal/1-0"), repository.streamCursors);
+        repository.listener.onOpen();
+        repository.listener.onHistoryChanged("new-journal/3-0"); // resync with replacement cursor
+        repository.listener.onHistoryChanged("new-journal/4-0");
+        scheduler.runNext(250);
+        repository.succeed(page("tx-replayed", null));
+        assertEquals(1, stateOf(viewModel).getTransactions().size());
+        assertEquals("tx-replayed", stateOf(viewModel).getTransactions().get(0).getTransactionId());
+
+        repository.listener.onHistoryChanged(null); // resync while the journal is unavailable
+        scheduler.runNext(250);
+        repository.succeed(page("tx-replayed", null));
+        repository.listener.onDisconnected();
+        scheduler.runNext(1_000);
+        assertEquals("new-journal/4-0", repository.streamCursors.get(2));
+    }
+
+    @Test
+    public void leavingScreenCancelsUpdatesAndIgnoresOldCallbacksOnReturn() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(emptyPage());
+        viewModel.startUpdates();
+        viewModel.startUpdates();
+        assertEquals(1, repository.streamCursors.size());
+        TransactionRepository.UpdateListener oldListener = repository.listener;
+        oldListener.onHistoryChanged("journal/1-0");
+        viewModel.stopUpdates();
+        assertEquals(1, repository.streamCancellations);
+        assertTrue(scheduler.tasks.isEmpty());
+
+        viewModel.startUpdates();
+        assertEquals(Arrays.asList(null, "journal/1-0"), repository.streamCursors);
+        oldListener.onHistoryChanged("journal/2-0");
+        oldListener.onDisconnected();
+        assertTrue(scheduler.tasks.isEmpty());
+        repository.listener.onDisconnected();
+        viewModel.stopUpdates();
+        assertTrue(scheduler.tasks.isEmpty());
+    }
+
+    @Test
+    public void liveRefreshRetriesRestFailureEvenWithoutAnotherEvent() {
+        FakeRepository repository = new FakeRepository(true);
+        FakeScheduler scheduler = new FakeScheduler();
+        repository.enqueueSuccess(page("tx-initial", null));
+        repository.enqueueError(new IOException("temporary"));
+        repository.enqueueSuccess(page("tx-after-retry", null));
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        viewModel.startUpdates();
+        repository.listener.onHistoryChanged("journal/1-0");
+        scheduler.runNext(250);
+        assertEquals("tx-initial", stateOf(viewModel).getTransactions().get(0).getTransactionId());
+        scheduler.runNext(5_000);
+        assertEquals("tx-after-retry", stateOf(viewModel).getTransactions().get(0).getTransactionId());
+    }
+
     private TransactionListState stateOf(TransactionListViewModel viewModel) {
         TransactionListState state = viewModel.getState().getValue();
         assertNotNull(state);
@@ -169,13 +317,17 @@ public final class TransactionListViewModelTest {
     }
 
     private TransactionPage page(String id, String nextCursor) {
+        return page(id, nextCursor, "success");
+    }
+
+    private TransactionPage page(String id, String nextCursor, String status) {
         String cursorJson = nextCursor == null ? "null" : "\"" + nextCursor + "\"";
         String json = "{\"items\":[{"
                 + "\"transaction_id\":\"" + id + "\","
                 + "\"terminal_id\":\"TERM-01\","
                 + "\"amount_minor\":1250,"
                 + "\"currency\":\"RUB\","
-                + "\"status\":\"success\","
+                + "\"status\":\"" + status + "\","
                 + "\"created_at\":\"2026-10-25T08:00:00.000Z\""
                 + "}],\"next_cursor\":" + cursorJson + "}";
         return new Gson().fromJson(json, TransactionPage.class);
@@ -186,7 +338,10 @@ public final class TransactionListViewModelTest {
         private final Deque<Result> results = new ArrayDeque<>();
         private final List<String> cursors = new ArrayList<>();
         private final List<TransactionFilter> filters = new ArrayList<>();
+        private final List<String> streamCursors = new ArrayList<>();
         private Callback pendingCallback;
+        private UpdateListener listener;
+        private int streamCancellations;
 
         FakeRepository(boolean autoDispatch) {
             this.autoDispatch = autoDispatch;
@@ -208,10 +363,18 @@ public final class TransactionListViewModelTest {
         }
 
         @Override
+        public Runnable openUpdates(String lastEventId, UpdateListener listener) {
+            streamCursors.add(lastEventId);
+            this.listener = listener;
+            return () -> streamCancellations++;
+        }
+
+        @Override
         public void getTransactions(TransactionFilter filter, String cursor, Callback callback) {
             filters.add(filter);
             cursors.add(cursor);
             if (!autoDispatch) {
+                assertNull(pendingCallback);
                 pendingCallback = callback;
                 return;
             }
@@ -222,6 +385,33 @@ public final class TransactionListViewModelTest {
             } else {
                 callback.onSuccess(result.page);
             }
+        }
+    }
+
+    private static final class FakeScheduler implements TransactionListViewModel.Scheduler {
+        private final Deque<ScheduledTask> tasks = new ArrayDeque<>();
+
+        @Override
+        public Runnable schedule(Runnable action, long delayMillis) {
+            ScheduledTask task = new ScheduledTask(action, delayMillis);
+            tasks.addLast(task);
+            return () -> tasks.remove(task);
+        }
+
+        void runNext(long expectedDelayMillis) {
+            ScheduledTask task = tasks.removeFirst();
+            assertEquals(expectedDelayMillis, task.delayMillis);
+            task.action.run();
+        }
+    }
+
+    private static final class ScheduledTask {
+        private final Runnable action;
+        private final long delayMillis;
+
+        ScheduledTask(Runnable action, long delayMillis) {
+            this.action = action;
+            this.delayMillis = delayMillis;
         }
     }
 

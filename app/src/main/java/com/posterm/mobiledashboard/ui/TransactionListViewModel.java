@@ -1,5 +1,8 @@
 package com.posterm.mobiledashboard.ui;
 
+import android.os.Handler;
+import android.os.Looper;
+
 import androidx.lifecycle.LiveData;
 import androidx.lifecycle.MutableLiveData;
 import androidx.lifecycle.ViewModel;
@@ -14,7 +17,13 @@ import java.util.Collections;
 import java.util.List;
 
 public final class TransactionListViewModel extends ViewModel {
+    private static final long UPDATE_DELAY_MILLIS = 250;
+    private static final long INITIAL_RECONNECT_DELAY_MILLIS = 1_000;
+    private static final long MAX_RECONNECT_DELAY_MILLIS = 30_000;
+    private static final long UPDATE_RETRY_DELAY_MILLIS = 5_000;
+
     private final TransactionRepository repository;
+    private final Scheduler scheduler;
     private final MutableLiveData<TransactionListState> state = new MutableLiveData<>();
     private final List<Transaction> transactions = new ArrayList<>();
     private final List<String> pageCursors = new ArrayList<>();
@@ -26,10 +35,111 @@ public final class TransactionListViewModel extends ViewModel {
     private Runnable retryRequest;
     private TransactionFilter currentFilter = TransactionFilter.empty();
 
+    private boolean updatesActive;
+    private int streamGeneration;
+    private String lastEventId;
+    private long reconnectDelayMillis = INITIAL_RECONNECT_DELAY_MILLIS;
+    private Runnable cancelStream;
+    private Runnable cancelReconnect;
+    private Runnable cancelUpdate;
+    private boolean updatePending;
+
     public TransactionListViewModel(TransactionRepository repository) {
+        this(repository, TransactionListViewModel::scheduleOnMainThread);
+    }
+
+    TransactionListViewModel(TransactionRepository repository, Scheduler scheduler) {
         this.repository = repository;
+        this.scheduler = scheduler;
         pageCursors.add(null);
         loadFirstPage(false);
+    }
+
+    public void startUpdates() {
+        if (updatesActive) {
+            return;
+        }
+        updatesActive = true;
+        reconnectDelayMillis = INITIAL_RECONNECT_DELAY_MILLIS;
+        openStream();
+    }
+
+    public void stopUpdates() {
+        updatesActive = false;
+        streamGeneration++;
+        if (cancelStream != null) {
+            cancelStream.run();
+            cancelStream = null;
+        }
+        if (cancelReconnect != null) {
+            cancelReconnect.run();
+            cancelReconnect = null;
+        }
+        if (cancelUpdate != null) {
+            cancelUpdate.run();
+            cancelUpdate = null;
+        }
+        updatePending = false;
+    }
+
+    @Override
+    protected void onCleared() {
+        stopUpdates();
+        requestGeneration++;
+        super.onCleared();
+    }
+
+    private void openStream() {
+        int generation = ++streamGeneration;
+        cancelStream = repository.openUpdates(lastEventId, new TransactionRepository.UpdateListener() {
+            @Override
+            public void onOpen() {
+                if (generation == streamGeneration) {
+                    reconnectDelayMillis = INITIAL_RECONNECT_DELAY_MILLIS;
+                    // A connection without a replay cursor starts at the journal tail.
+                    onHistoryChanged(null);
+                }
+            }
+
+            @Override
+            public void onHistoryChanged(String eventId) {
+                if (generation != streamGeneration) {
+                    return;
+                }
+                if (eventId != null && !eventId.isEmpty()) {
+                    lastEventId = eventId;
+                }
+                updatePending = true;
+                scheduleUpdate(UPDATE_DELAY_MILLIS);
+            }
+
+            @Override
+            public void onDisconnected() {
+                if (generation != streamGeneration) {
+                    return;
+                }
+                streamGeneration++;
+                cancelStream = null;
+                cancelReconnect = scheduler.schedule(() -> {
+                    cancelReconnect = null;
+                    openStream();
+                }, reconnectDelayMillis);
+                reconnectDelayMillis = Math.min(MAX_RECONNECT_DELAY_MILLIS, reconnectDelayMillis * 2);
+            }
+        });
+    }
+
+    private void scheduleUpdate(long delayMillis) {
+        if (!updatesActive || !updatePending || requestInFlight || cancelUpdate != null) {
+            return;
+        }
+        cancelUpdate = scheduler.schedule(() -> {
+            cancelUpdate = null;
+            if (!requestInFlight) {
+                updatePending = false;
+                loadPage(pageCursors.get(currentPageIndex), currentPageIndex, false, false, true);
+            }
+        }, delayMillis);
     }
 
     public LiveData<TransactionListState> getState() {
@@ -96,6 +206,16 @@ public final class TransactionListViewModel extends ViewModel {
             boolean refreshing,
             boolean paging
     ) {
+        loadPage(cursor, targetPageIndex, refreshing, paging, false);
+    }
+
+    private void loadPage(
+            String cursor,
+            int targetPageIndex,
+            boolean refreshing,
+            boolean paging,
+            boolean liveUpdate
+    ) {
         if (requestInFlight) {
             return;
         }
@@ -106,7 +226,7 @@ public final class TransactionListViewModel extends ViewModel {
             publish(TransactionListState.Status.CONTENT, false, true, null);
         } else if (refreshing && !transactions.isEmpty()) {
             publish(TransactionListState.Status.CONTENT, true, false, null);
-        } else {
+        } else if (!liveUpdate) {
             publish(TransactionListState.Status.LOADING, false, false, null);
         }
 
@@ -123,6 +243,7 @@ public final class TransactionListViewModel extends ViewModel {
                 nextCursor = page == null ? null : page.getNextCursor();
                 currentPageIndex = targetPageIndex;
                 publish(currentContentStatus(), false, false, null);
+                scheduleUpdate(UPDATE_DELAY_MILLIS);
             }
 
             @Override
@@ -131,13 +252,17 @@ public final class TransactionListViewModel extends ViewModel {
                     return;
                 }
                 requestInFlight = false;
-                retryRequest = () -> loadPage(cursor, targetPageIndex, refreshing, paging);
+                retryRequest = () -> loadPage(cursor, targetPageIndex, refreshing, paging, liveUpdate);
                 if (transactions.isEmpty()) {
                     nextCursor = null;
                     publish(TransactionListState.Status.ERROR, false, false, messageOf(error));
                 } else {
                     publish(TransactionListState.Status.CONTENT, false, false, messageOf(error));
                 }
+                if (liveUpdate && updatesActive) {
+                    updatePending = true;
+                }
+                scheduleUpdate(liveUpdate ? UPDATE_RETRY_DELAY_MILLIS : UPDATE_DELAY_MILLIS);
             }
         });
     }
@@ -186,5 +311,15 @@ public final class TransactionListViewModel extends ViewModel {
             return "Unknown transaction loading error";
         }
         return error.getMessage();
+    }
+
+    private static Runnable scheduleOnMainThread(Runnable action, long delayMillis) {
+        Handler handler = new Handler(Looper.getMainLooper());
+        handler.postDelayed(action, delayMillis);
+        return () -> handler.removeCallbacks(action);
+    }
+
+    interface Scheduler {
+        Runnable schedule(Runnable action, long delayMillis);
     }
 }

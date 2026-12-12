@@ -23,7 +23,7 @@ public final class TransactionRepositoryProvider {
                     BuildConfig.PAYMENT_API_URL,
                     BuildConfig.PAYMENT_API_TOKEN
             );
-            return new ApiTransactionRepository(PaymentProcessorClient.create(configuration).getApi());
+            return new ApiTransactionRepository(PaymentProcessorClient.create(configuration));
         } catch (IllegalArgumentException error) {
             String message = context.getString(R.string.transactions_api_configuration_error);
             return (filter, cursor, callback) -> callback.onError(new IllegalStateException(message));
