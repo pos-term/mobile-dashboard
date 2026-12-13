@@ -22,6 +22,14 @@ public final class TransactionListViewModel extends ViewModel {
     private static final long MAX_RECONNECT_DELAY_MILLIS = 30_000;
     private static final long UPDATE_RETRY_DELAY_MILLIS = 5_000;
 
+    private enum RequestKind {
+        INITIAL, REFRESH, PAGING, LIVE_UPDATE
+    }
+
+    private enum Direction {
+        NEXT, PREVIOUS
+    }
+
     private final TransactionRepository repository;
     private final Scheduler scheduler;
     private final MutableLiveData<TransactionListState> state = new MutableLiveData<>();
@@ -30,7 +38,8 @@ public final class TransactionListViewModel extends ViewModel {
 
     private String nextCursor;
     private int currentPageIndex;
-    private boolean requestInFlight;
+    private RequestKind activeRequest;
+    private Direction pendingNavigation;
     private int requestGeneration;
     private Runnable retryRequest;
     private TransactionFilter currentFilter = TransactionFilter.empty();
@@ -52,7 +61,7 @@ public final class TransactionListViewModel extends ViewModel {
         this.repository = repository;
         this.scheduler = scheduler;
         pageCursors.add(null);
-        loadFirstPage(false);
+        loadPage(null, 0, RequestKind.INITIAL);
     }
 
     public void startUpdates() {
@@ -86,6 +95,7 @@ public final class TransactionListViewModel extends ViewModel {
     protected void onCleared() {
         stopUpdates();
         requestGeneration++;
+        pendingNavigation = null;
         super.onCleared();
     }
 
@@ -130,14 +140,14 @@ public final class TransactionListViewModel extends ViewModel {
     }
 
     private void scheduleUpdate(long delayMillis) {
-        if (!updatesActive || !updatePending || requestInFlight || cancelUpdate != null) {
+        if (!updatesActive || !updatePending || activeRequest != null || cancelUpdate != null) {
             return;
         }
         cancelUpdate = scheduler.schedule(() -> {
             cancelUpdate = null;
-            if (!requestInFlight) {
+            if (activeRequest == null) {
                 updatePending = false;
-                loadPage(pageCursors.get(currentPageIndex), currentPageIndex, false, false, true);
+                loadPage(pageCursors.get(currentPageIndex), currentPageIndex, RequestKind.LIVE_UPDATE);
             }
         }, delayMillis);
     }
@@ -157,18 +167,19 @@ public final class TransactionListViewModel extends ViewModel {
         }
 
         requestGeneration++;
-        requestInFlight = false;
+        activeRequest = null;
+        pendingNavigation = null;
         currentFilter = safeFilter;
         transactions.clear();
         nextCursor = null;
         currentPageIndex = 0;
         pageCursors.clear();
         pageCursors.add(null);
-        loadFirstPage(false);
+        loadPage(null, 0, RequestKind.INITIAL);
     }
 
     public void refresh() {
-        loadPage(pageCursors.get(currentPageIndex), currentPageIndex, true, false);
+        loadPage(pageCursors.get(currentPageIndex), currentPageIndex, RequestKind.REFRESH);
     }
 
     public void retry() {
@@ -178,72 +189,78 @@ public final class TransactionListViewModel extends ViewModel {
     }
 
     public void loadNextPage() {
-        if (requestInFlight || nextCursor == null) {
-            return;
-        }
-
-        String requestedCursor = nextCursor;
-        int targetPageIndex = currentPageIndex + 1;
-        rememberPageCursor(targetPageIndex, requestedCursor);
-        loadPage(requestedCursor, targetPageIndex, false, true);
+        navigate(Direction.NEXT);
     }
 
     public void loadPreviousPage() {
-        if (requestInFlight || currentPageIndex == 0) {
+        navigate(Direction.PREVIOUS);
+    }
+
+    private void navigate(Direction direction) {
+        if (direction == Direction.NEXT ? nextCursor == null : currentPageIndex == 0) {
             return;
         }
-        int targetPageIndex = currentPageIndex - 1;
-        loadPage(pageCursors.get(targetPageIndex), targetPageIndex, false, true);
+        if (activeRequest != null) {
+            if (activeRequest == RequestKind.LIVE_UPDATE && pendingNavigation == null) {
+                pendingNavigation = direction;
+            }
+            return;
+        }
+        if (direction == Direction.NEXT) {
+            loadPage(nextCursor, currentPageIndex + 1, RequestKind.PAGING);
+        } else {
+            int previousPageIndex = currentPageIndex - 1;
+            loadPage(pageCursors.get(previousPageIndex), previousPageIndex, RequestKind.PAGING);
+        }
     }
 
-    private void loadFirstPage(boolean refreshing) {
-        loadPage(null, 0, refreshing, false);
-    }
-
-    private void loadPage(
-            String cursor,
-            int targetPageIndex,
-            boolean refreshing,
-            boolean paging
-    ) {
-        loadPage(cursor, targetPageIndex, refreshing, paging, false);
-    }
-
-    private void loadPage(
-            String cursor,
-            int targetPageIndex,
-            boolean refreshing,
-            boolean paging,
-            boolean liveUpdate
-    ) {
-        if (requestInFlight) {
+    private void loadPage(String cursor, int targetPageIndex, RequestKind kind) {
+        if (activeRequest != null) {
             return;
         }
 
-        requestInFlight = true;
+        activeRequest = kind;
         retryRequest = null;
-        if (paging && !transactions.isEmpty()) {
+        if (kind == RequestKind.PAGING && !transactions.isEmpty()) {
             publish(TransactionListState.Status.CONTENT, false, true, null);
-        } else if (refreshing && !transactions.isEmpty()) {
+        } else if (kind == RequestKind.REFRESH && !transactions.isEmpty()) {
             publish(TransactionListState.Status.CONTENT, true, false, null);
-        } else if (!liveUpdate) {
+        } else if (kind != RequestKind.LIVE_UPDATE) {
             publish(TransactionListState.Status.LOADING, false, false, null);
         }
 
-        int generation = requestGeneration;
+        requestPage(cursor, targetPageIndex, kind, requestGeneration);
+    }
+
+    private void requestPage(String cursor, int targetPageIndex, RequestKind kind, int generation) {
         repository.getTransactions(currentFilter, cursor, new TransactionRepository.Callback() {
             @Override
             public void onSuccess(TransactionPage page) {
                 if (generation != requestGeneration) {
                     return;
                 }
-                requestInFlight = false;
+                List<Transaction> items = itemsOrEmpty(page);
+                if (items.isEmpty() && targetPageIndex > 0) {
+                    // This cursor no longer has matching rows. Keep the current view until
+                    // we find the nearest usable page or confirm the entire result is empty.
+                    int previousPageIndex = targetPageIndex - 1;
+                    requestPage(pageCursors.get(previousPageIndex), previousPageIndex, kind, generation);
+                    return;
+                }
+
+                boolean stayedOnPage = currentPageIndex == targetPageIndex;
+                if (pageCursors.size() == targetPageIndex) {
+                    pageCursors.add(cursor);
+                } else {
+                    pageCursors.set(targetPageIndex, cursor);
+                    pageCursors.subList(targetPageIndex + 1, pageCursors.size()).clear();
+                }
                 transactions.clear();
-                transactions.addAll(itemsOrEmpty(page));
-                nextCursor = page == null ? null : page.getNextCursor();
+                transactions.addAll(items);
+                nextCursor = items.isEmpty() ? null : page.getNextCursor();
                 currentPageIndex = targetPageIndex;
                 publish(currentContentStatus(), false, false, null);
-                scheduleUpdate(UPDATE_DELAY_MILLIS);
+                finishRequest(stayedOnPage, UPDATE_DELAY_MILLIS);
             }
 
             @Override
@@ -251,28 +268,31 @@ public final class TransactionListViewModel extends ViewModel {
                 if (generation != requestGeneration) {
                     return;
                 }
-                requestInFlight = false;
-                retryRequest = () -> loadPage(cursor, targetPageIndex, refreshing, paging, liveUpdate);
+                retryRequest = () -> loadPage(cursor, targetPageIndex, kind);
                 if (transactions.isEmpty()) {
                     nextCursor = null;
                     publish(TransactionListState.Status.ERROR, false, false, messageOf(error));
                 } else {
                     publish(TransactionListState.Status.CONTENT, false, false, messageOf(error));
                 }
+                boolean liveUpdate = kind == RequestKind.LIVE_UPDATE;
                 if (liveUpdate && updatesActive) {
                     updatePending = true;
                 }
-                scheduleUpdate(liveUpdate ? UPDATE_RETRY_DELAY_MILLIS : UPDATE_DELAY_MILLIS);
+                finishRequest(targetPageIndex == currentPageIndex,
+                        liveUpdate ? UPDATE_RETRY_DELAY_MILLIS : UPDATE_DELAY_MILLIS);
             }
         });
     }
 
-    private void rememberPageCursor(int pageIndex, String cursor) {
-        if (pageCursors.size() == pageIndex) {
-            pageCursors.add(cursor);
-        } else if (pageCursors.size() > pageIndex) {
-            pageCursors.set(pageIndex, cursor);
+    private void finishRequest(boolean allowNavigation, long updateDelayMillis) {
+        activeRequest = null;
+        Direction navigation = pendingNavigation;
+        pendingNavigation = null;
+        if (allowNavigation && navigation != null) {
+            navigate(navigation);
         }
+        scheduleUpdate(updateDelayMillis);
     }
 
     private List<Transaction> itemsOrEmpty(TransactionPage page) {

@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule;
@@ -228,10 +229,208 @@ public final class TransactionListViewModelTest {
         repository.succeed(page("tx-page-2", "cursor-3"));
         scheduler.runNext(250);
         assertEquals(Arrays.asList(null, "cursor-2", "cursor-2"), repository.cursors);
-        repository.succeed(emptyPage());
+        repository.succeed(page("tx-page-2-updated", null));
         assertEquals(2, stateOf(viewModel).getPageNumber());
         assertTrue(stateOf(viewModel).hasPrevious());
         assertFalse(stateOf(viewModel).hasMore());
+        assertEquals("tx-page-2-updated",
+                stateOf(viewModel).getTransactions().get(0).getTransactionId());
+    }
+
+    @Test
+    public void nextTapDuringLiveUpdateUsesFreshCursorBeforePendingUpdate() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(page("tx-first", "old-cursor"));
+        startLiveUpdate(viewModel, repository, scheduler);
+
+        assertFalse(stateOf(viewModel).isLoadingMore());
+        viewModel.loadNextPage();
+        viewModel.loadNextPage();
+        repository.listener.onHistoryChanged("journal/2-0");
+        assertEquals(Arrays.asList(null, null), repository.cursors);
+
+        repository.succeed(page("tx-first", "fresh-cursor"));
+        assertEquals(Arrays.asList(null, null, "fresh-cursor"), repository.cursors);
+        assertTrue(stateOf(viewModel).isLoadingMore());
+        assertTrue(scheduler.tasks.isEmpty());
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-second", "cursor-3"));
+        assertEquals(2, stateOf(viewModel).getPageNumber());
+
+        scheduler.runNext(250);
+        assertEquals(Arrays.asList(null, null, "fresh-cursor", "fresh-cursor"), repository.cursors);
+        repository.succeed(page("tx-second-updated", null));
+        assertEquals(2, stateOf(viewModel).getPageNumber());
+        assertTrue(scheduler.tasks.isEmpty());
+    }
+
+    @Test
+    public void previousTapDuringLiveUpdateUsesRememberedCursorOnce() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(page("tx-first", "cursor-2"));
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-second", "cursor-3"));
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-third", "cursor-4"));
+        startLiveUpdate(viewModel, repository, scheduler);
+
+        viewModel.loadPreviousPage();
+        viewModel.loadPreviousPage();
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-third", "new-cursor-4"));
+        assertEquals(Arrays.asList(null, "cursor-2", "cursor-3", "cursor-3", "cursor-2"),
+                repository.cursors);
+        repository.succeed(page("tx-second-new", "new-cursor-3"));
+        assertEquals(2, stateOf(viewModel).getPageNumber());
+        assertEquals(5, repository.cursors.size());
+    }
+
+    @Test
+    public void nextTapIsDroppedWhenLiveUpdateRemovesNextPage() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(page("tx-first", "old-cursor"));
+        startLiveUpdate(viewModel, repository, scheduler);
+
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-first", null));
+
+        assertEquals(Arrays.asList(null, null), repository.cursors);
+        assertEquals(1, stateOf(viewModel).getPageNumber());
+        assertFalse(stateOf(viewModel).hasMore());
+    }
+
+    @Test
+    public void changingFilterDiscardsQueuedNavigationAndLateLiveResponse() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(page("tx-first", "old-cursor"));
+        startLiveUpdate(viewModel, repository, scheduler);
+        viewModel.loadNextPage();
+        TransactionRepository.Callback oldUpdate = repository.takeCallback();
+        TransactionFilter filter = new TransactionFilter(null, TransactionStatus.FAILED, null, null);
+
+        viewModel.applyFilter(filter);
+        repository.succeed(page("tx-filtered", "filtered-cursor"));
+        oldUpdate.onSuccess(page("tx-stale", "stale-cursor"));
+        repository.listener.onHistoryChanged("journal/2-0");
+        scheduler.runNext(250);
+        repository.succeed(page("tx-filtered-updated", "new-filtered-cursor"));
+
+        assertEquals(Arrays.asList(null, null, null, null), repository.cursors);
+        assertEquals(filter, repository.filters.get(3));
+        assertEquals(1, stateOf(viewModel).getPageNumber());
+        assertEquals("tx-filtered-updated",
+                stateOf(viewModel).getTransactions().get(0).getTransactionId());
+    }
+
+    @Test
+    public void emptySecondPageRestoresTwentyFilteredTransactionsOnFirstPage() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(emptyPage());
+        TransactionFilter filter = new TransactionFilter(null, TransactionStatus.PENDING, null, null);
+        viewModel.applyFilter(filter);
+        repository.succeed(pageWithTransactions(20, "cursor-2"));
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-second", null, "pending"));
+        startLiveUpdate(viewModel, repository, scheduler);
+
+        viewModel.loadPreviousPage();
+        TransactionListState displayed = stateOf(viewModel);
+        repository.succeed(emptyPage());
+        assertSame(displayed, stateOf(viewModel));
+        assertEquals(filter, repository.filters.get(4));
+        repository.succeed(pageWithTransactions(20, null));
+
+        TransactionListState restored = stateOf(viewModel);
+        assertEquals(Arrays.asList(null, null, "cursor-2", "cursor-2", null), repository.cursors);
+        assertEquals(TransactionListState.Status.CONTENT, restored.getStatus());
+        assertEquals(1, restored.getPageNumber());
+        assertEquals(20, restored.getTransactions().size());
+        assertFalse(restored.hasPrevious());
+        assertFalse(restored.hasMore());
+
+        repository.listener.onHistoryChanged("journal/2-0");
+        scheduler.runNext(250);
+        repository.succeed(pageWithTransactions(20, "fresh-cursor-2"));
+        viewModel.loadNextPage();
+        assertEquals("fresh-cursor-2", repository.cursors.get(6));
+    }
+
+    @Test
+    public void emptyResultWalksBackToFirstPageBeforePublishingEmpty() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(page("tx-first", "cursor-2"));
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-second", "cursor-3"));
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-third", null));
+        startLiveUpdate(viewModel, repository, scheduler);
+
+        TransactionListState displayed = stateOf(viewModel);
+        repository.succeed(emptyPage());
+        assertSame(displayed, stateOf(viewModel));
+        repository.succeed(emptyPage());
+        assertSame(displayed, stateOf(viewModel));
+        repository.succeed(emptyPage());
+
+        assertEquals(Arrays.asList(null, "cursor-2", "cursor-3", "cursor-3", "cursor-2", null),
+                repository.cursors);
+        assertEquals(TransactionListState.Status.EMPTY, stateOf(viewModel).getStatus());
+        assertEquals(1, stateOf(viewModel).getPageNumber());
+        assertFalse(stateOf(viewModel).hasPrevious());
+        assertFalse(stateOf(viewModel).hasMore());
+    }
+
+    @Test
+    public void failedFallbackKeepsSecondPageAndRetryUsesTheFailedCursor() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(page("tx-first", "cursor-2"));
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-second", null));
+        startLiveUpdate(viewModel, repository, scheduler);
+        repository.succeed(emptyPage());
+
+        repository.takeCallback().onError(new IOException("offline"));
+        assertEquals("offline", stateOf(viewModel).getErrorMessage());
+        assertEquals(2, stateOf(viewModel).getPageNumber());
+        assertEquals("tx-second", stateOf(viewModel).getTransactions().get(0).getTransactionId());
+        viewModel.retry();
+        assertEquals(Arrays.asList(null, "cursor-2", "cursor-2", null, null), repository.cursors);
+        repository.succeed(page("tx-first-new", null));
+        assertEquals(1, stateOf(viewModel).getPageNumber());
+        assertNull(stateOf(viewModel).getErrorMessage());
+    }
+
+    @Test
+    public void changingFilterDuringFallbackIgnoresTheOldPreviousPage() {
+        FakeRepository repository = new FakeRepository(false);
+        FakeScheduler scheduler = new FakeScheduler();
+        TransactionListViewModel viewModel = new TransactionListViewModel(repository, scheduler);
+        repository.succeed(page("tx-first", "cursor-2"));
+        viewModel.loadNextPage();
+        repository.succeed(page("tx-second", null));
+        startLiveUpdate(viewModel, repository, scheduler);
+        repository.succeed(emptyPage());
+        TransactionRepository.Callback oldFallback = repository.takeCallback();
+
+        viewModel.applyFilter(new TransactionFilter(null, TransactionStatus.FAILED, null, null));
+        repository.succeed(page("tx-filtered", null, "failed"));
+        TransactionListState filtered = stateOf(viewModel);
+        oldFallback.onSuccess(page("tx-old-first", null));
+        assertSame(filtered, stateOf(viewModel));
     }
 
     @Test
@@ -312,6 +511,14 @@ public final class TransactionListViewModelTest {
         return state;
     }
 
+    private void startLiveUpdate(
+            TransactionListViewModel viewModel, FakeRepository repository, FakeScheduler scheduler
+    ) {
+        viewModel.startUpdates();
+        repository.listener.onHistoryChanged("journal/1-0");
+        scheduler.runNext(250);
+    }
+
     private TransactionPage emptyPage() {
         return new Gson().fromJson("{\"items\":[],\"next_cursor\":null}", TransactionPage.class);
     }
@@ -321,16 +528,31 @@ public final class TransactionListViewModelTest {
     }
 
     private TransactionPage page(String id, String nextCursor, String status) {
+        return pageWithItems(List.of(transactionJson(id, status)), nextCursor);
+    }
+
+    private TransactionPage pageWithTransactions(int count, String nextCursor) {
+        List<String> items = new ArrayList<>();
+        for (int index = 1; index <= count; index++) {
+            items.add(transactionJson("tx-" + index, "pending"));
+        }
+        return pageWithItems(items, nextCursor);
+    }
+
+    private TransactionPage pageWithItems(List<String> items, String nextCursor) {
         String cursorJson = nextCursor == null ? "null" : "\"" + nextCursor + "\"";
-        String json = "{\"items\":[{"
-                + "\"transaction_id\":\"" + id + "\","
+        String json = "{\"items\":[" + String.join(",", items)
+                + "],\"next_cursor\":" + cursorJson + "}";
+        return new Gson().fromJson(json, TransactionPage.class);
+    }
+
+    private String transactionJson(String id, String status) {
+        return "{\"transaction_id\":\"" + id + "\","
                 + "\"terminal_id\":\"TERM-01\","
                 + "\"amount_minor\":1250,"
                 + "\"currency\":\"RUB\","
                 + "\"status\":\"" + status + "\","
-                + "\"created_at\":\"2026-10-25T08:00:00.000Z\""
-                + "}],\"next_cursor\":" + cursorJson + "}";
-        return new Gson().fromJson(json, TransactionPage.class);
+                + "\"created_at\":\"2026-10-25T08:00:00.000Z\"}";
     }
 
     private static final class FakeRepository implements TransactionRepository {
@@ -356,10 +578,14 @@ public final class TransactionListViewModelTest {
         }
 
         void succeed(TransactionPage page) {
+            takeCallback().onSuccess(page);
+        }
+
+        Callback takeCallback() {
             assertNotNull(pendingCallback);
             Callback callback = pendingCallback;
             pendingCallback = null;
-            callback.onSuccess(page);
+            return callback;
         }
 
         @Override

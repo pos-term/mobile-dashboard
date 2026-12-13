@@ -162,8 +162,9 @@ public final class MainActivity extends AppCompatActivity {
                         : View.GONE
         );
         pageNumber.setText(getString(R.string.page_number, state.getPageNumber()));
-        previousPageButton.setEnabled(state.hasPrevious() && !state.isLoadingMore());
-        nextPageButton.setEnabled(state.hasMore() && !state.isLoadingMore());
+        boolean pagingAvailable = !state.isLoadingMore() && !state.isRefreshing();
+        previousPageButton.setEnabled(state.hasPrevious() && pagingAvailable);
+        nextPageButton.setEnabled(state.hasMore() && pagingAvailable);
 
         loadingIndicator.setVisibility(
                 state.getStatus() == TransactionListState.Status.LOADING ? View.VISIBLE : View.GONE
