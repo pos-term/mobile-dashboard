@@ -14,6 +14,8 @@ import androidx.core.graphics.Insets;
 import androidx.core.util.Pair;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.lifecycle.DefaultLifecycleObserver;
+import androidx.lifecycle.LifecycleOwner;
 import androidx.lifecycle.ViewModel;
 import androidx.lifecycle.ViewModelProvider;
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -89,6 +91,17 @@ public final class MainActivity extends AppCompatActivity {
         MaterialButton retryButton = findViewById(R.id.retry_button);
         retryButton.setOnClickListener(view -> viewModel.retry());
         viewModel.getState().observe(this, state -> render(state, viewModel));
+        getLifecycle().addObserver(new DefaultLifecycleObserver() {
+            @Override
+            public void onStart(@NonNull LifecycleOwner owner) {
+                viewModel.startUpdates();
+            }
+
+            @Override
+            public void onStop(@NonNull LifecycleOwner owner) {
+                viewModel.stopUpdates();
+            }
+        });
     }
 
     private void bindViews() {
@@ -149,8 +162,9 @@ public final class MainActivity extends AppCompatActivity {
                         : View.GONE
         );
         pageNumber.setText(getString(R.string.page_number, state.getPageNumber()));
-        previousPageButton.setEnabled(state.hasPrevious() && !state.isLoadingMore());
-        nextPageButton.setEnabled(state.hasMore() && !state.isLoadingMore());
+        boolean pagingAvailable = !state.isLoadingMore() && !state.isRefreshing();
+        previousPageButton.setEnabled(state.hasPrevious() && pagingAvailable);
+        nextPageButton.setEnabled(state.hasMore() && pagingAvailable);
 
         loadingIndicator.setVisibility(
                 state.getStatus() == TransactionListState.Status.LOADING ? View.VISIBLE : View.GONE
