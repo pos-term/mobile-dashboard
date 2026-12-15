@@ -33,6 +33,8 @@
     <string name="filter_reason_card_declined">Card declined</string>
     <string name="filter_reason_expired_card">Card expired</string>
     <string name="filter_reason_limit_exceeded">Limit exceeded</string>
+    <string name="filter_reason_unsupported_currency">Unsupported currency</string>
+    <string name="filter_reason_amount_below_minimum">Amount below minimum</string>
     <string name="filter_invalid_values">Select a currency for amounts and check the range.</string>
     <string name="filter_date_range">Select date range</string>
     <string name="filter_date_range_value">%1$s — %2$s</string>

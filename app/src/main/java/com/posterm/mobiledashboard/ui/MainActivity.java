@@ -54,7 +54,9 @@ public final class MainActivity extends AppCompatActivity {
             "insufficient_funds",
             "card_declined",
             "expired_card",
-            "LIMIT_EXCEEDED"
+            "LIMIT_EXCEEDED",
+            "UNSUPPORTED_CURRENCY",
+            "AMOUNT_BELOW_MINIMUM"
     };
 
     private TransactionAdapter adapter;
@@ -373,6 +375,14 @@ public final class MainActivity extends AppCompatActivity {
         options.add(new FailureReasonOption(
                 FAILURE_REASON_CODES[4],
                 getString(R.string.filter_reason_limit_exceeded)
+        ));
+        options.add(new FailureReasonOption(
+                FAILURE_REASON_CODES[5],
+                getString(R.string.filter_reason_unsupported_currency)
+        ));
+        options.add(new FailureReasonOption(
+                FAILURE_REASON_CODES[6],
+                getString(R.string.filter_reason_amount_below_minimum)
         ));
 
         FailureReasonOption selected = options.get(0);
