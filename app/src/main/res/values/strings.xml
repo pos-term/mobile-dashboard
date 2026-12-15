@@ -33,6 +33,8 @@
     <string name="filter_reason_card_declined">Карта отклонена</string>
     <string name="filter_reason_expired_card">Срок действия карты истёк</string>
     <string name="filter_reason_limit_exceeded">Превышен лимит</string>
+    <string name="filter_reason_unsupported_currency">Валюта не поддерживается</string>
+    <string name="filter_reason_amount_below_minimum">Сумма ниже минимума</string>
     <string name="filter_invalid_values">Для суммы укажите валюту и проверьте диапазон.</string>
     <string name="filter_date_range">Выбрать период</string>
     <string name="filter_date_range_value">%1$s — %2$s</string>
